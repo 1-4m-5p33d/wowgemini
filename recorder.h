@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -14,12 +15,12 @@ class Recorder {
 public:
     ~Recorder() { close(); }
 
-    MMRESULT start(HWND window) {
+    MMRESULT start(HWND window, const std::wstring& microphone = {}) {
         wav_.assign(sizeof(WavHeader), 0);
         window_ = window;
         next_ = 0;
         WAVEFORMATEX format{WAVE_FORMAT_PCM, 1, sampleRate, bytesPerSecond, 2, 16, 0};
-        MMRESULT result = waveInOpen(&device_, WAVE_MAPPER, &format,
+        MMRESULT result = waveInOpen(&device_, microphoneId(microphone), &format,
                                      reinterpret_cast<DWORD_PTR>(window), 0, CALLBACK_WINDOW);
         if (result != MMSYSERR_NOERROR) return result;
 
@@ -39,6 +40,24 @@ public:
 
     bool active() const { return device_ != nullptr; }
 
+    std::size_t audioBytes() const {
+        return wav_.empty() ? 0 : wav_.size() - sizeof(WavHeader);
+    }
+
+    static double duration(std::size_t wavBytes) {
+        return wavBytes > sizeof(WavHeader) ? (wavBytes - sizeof(WavHeader)) / double(bytesPerSecond) : 0;
+    }
+
+    static std::vector<std::wstring> microphones() {
+        std::vector<std::wstring> names;
+        for (UINT id = 0; id < waveInGetNumDevs(); ++id) {
+            WAVEINCAPSW device{};
+            if (waveInGetDevCapsW(id, &device, sizeof(device)) == MMSYSERR_NOERROR)
+                names.emplace_back(device.szPname);
+        }
+        return names;
+    }
+
     MMRESULT onData(HWAVEIN device, WAVEHDR* header) {
         if (!device_ || device != device_ || header != &buffers_[next_].header)
             return MMSYSERR_NOERROR;
@@ -55,18 +74,35 @@ public:
 
     std::vector<std::uint8_t> finish() {
         close();
+        return takeChunk();
+    }
+
+    std::vector<std::uint8_t> takeChunk() {
         if (wav_.size() <= sizeof(WavHeader)) return {};
         WavHeader header;
         header.dataSize = static_cast<std::uint32_t>(wav_.size() - sizeof(header));
         header.riffSize = header.dataSize + sizeof(header) - 8;
         std::memcpy(wav_.data(), &header, sizeof(header));
-        return std::exchange(wav_, {});
+        auto chunk = std::exchange(wav_, {});
+        if (device_) wav_.resize(sizeof(WavHeader));
+        return chunk;
     }
 
 private:
     static constexpr std::uint32_t sampleRate = 16'000;
     static constexpr std::uint32_t bytesPerSecond = sampleRate * 2;
     static constexpr std::size_t maxAudioBytes = bytesPerSecond * 60 * 5;
+
+    static UINT microphoneId(const std::wstring& name) {
+        if (!name.empty()) {
+            for (UINT id = 0; id < waveInGetNumDevs(); ++id) {
+                WAVEINCAPSW device{};
+                if (waveInGetDevCapsW(id, &device, sizeof(device)) == MMSYSERR_NOERROR &&
+                    name == device.szPname) return id;
+            }
+        }
+        return WAVE_MAPPER;
+    }
 
     struct WavHeader {
         char riff[4] = {'R', 'I', 'F', 'F'};

@@ -12,6 +12,7 @@
 #include "gemini.h"
 #include "recorder.h"
 #include "resource.h"
+#include "settings.h"
 
 namespace {
 constexpr wchar_t appName[] = L"WowGemini";
@@ -21,8 +22,10 @@ constexpr UINT transcriptMessage = WM_APP + 2;
 constexpr UINT trayMessage = WM_APP + 3;
 constexpr UINT_PTR hideTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
-constexpr UINT changeKeyCommand = 1;
-constexpr UINT quitCommand = 2;
+constexpr UINT setupCommand = 1;
+constexpr UINT historyCommand = 2;
+constexpr UINT quitCommand = 3;
+constexpr std::size_t liveChunkBytes = 6 * 32000;
 
 enum class State { idle, recording, processing };
 
@@ -37,17 +40,41 @@ HWND window{};
 HINSTANCE instance{};
 HHOOK keyboardHook{};
 UINT taskbarCreated{};
-std::array<bool, 256> keysDown{};
-bool chordPending{};
 bool editingKey{};
 State state = State::idle;
 Recorder recorder;
 std::wstring apiKey;
-std::wstring pendingText;
 std::wstring statusText;
-Focus pasteTarget;
-ULONGLONG pasteDeadline{};
 COLORREF statusColor{};
+Settings settings;
+ShortcutState shortcuts;
+
+struct Dictation {
+    bool translation{};
+    bool held{};
+    bool live{};
+    bool inFlight{};
+    bool skipPaste{};
+    bool finalizing{};
+    bool partialError{};
+    double duration{};
+    std::size_t pasted{};
+    Focus target;
+    std::wstring text;
+    std::vector<std::uint8_t> tail;
+    ULONGLONG deadline{};
+    ULONGLONG clipboardReady{};
+};
+
+Dictation dictation;
+UINT_PTR generation{};
+
+void updateShortcuts() {
+    shortcuts.primary = settings.primary;
+    shortcuts.handsFree = settings.handsFree;
+    shortcuts.translation = settings.translation;
+    shortcuts.hold = settings.hold;
+}
 
 Focus foregroundFocus() {
     Focus focus;
@@ -89,6 +116,8 @@ void showStatus(std::wstring text, COLORREF color = RGB(21, 29, 41), UINT durati
 }
 
 void idleStatus(std::wstring text) {
+    KillTimer(window, pasteTimer);
+    dictation = {};
     state = State::idle;
     showStatus(std::move(text), RGB(21, 29, 41), 3500);
 }
@@ -157,76 +186,118 @@ INPUT keyboardInput(WORD key, DWORD flags = 0) {
     return input;
 }
 
-bool isChordKey(DWORD key) {
-    return key == VK_LCONTROL || key == VK_RCONTROL || key == VK_LWIN || key == VK_RWIN;
-}
-
-bool chordKeysHeld() {
-    return (keysDown[VK_LCONTROL] || keysDown[VK_RCONTROL]) && (keysDown[VK_LWIN] || keysDown[VK_RWIN]);
-}
-
 LRESULT CALLBACK keyboardProc(int code, WPARAM message, LPARAM data) {
     if (code == HC_ACTION) {
         const auto& event = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
-        if (!(event.flags & LLKHF_INJECTED) && event.vkCode < keysDown.size()) {
-            const DWORD key = event.vkCode;
-            const bool down = !(event.flags & LLKHF_UP);
-            const bool chordWasHeld = chordKeysHeld();
-            keysDown[key] = down;
-            if (down && !isChordKey(key)) chordPending = false;
-            if (down && isChordKey(key) && !chordWasHeld && chordKeysHeld()) {
-                chordPending = !editingKey;
-                for (DWORD other = 0; other < keysDown.size(); ++other) {
-                    if (keysDown[other] && !isChordKey(other)) chordPending = false;
-                }
-            }
-            if (!down && isChordKey(key) && chordPending && !chordKeysHeld()) {
-                chordPending = false;
-                // Mark Win as used so releasing it does not open the Start menu.
+        if (!(event.flags & LLKHF_INJECTED)) {
+            const auto result = shortcuts.update(event.vkCode, !(event.flags & LLKHF_UP), !editingKey);
+            if (result.maskWin) {
                 INPUT mask[] = {keyboardInput(0xE8), keyboardInput(0xE8, KEYEVENTF_KEYUP)};
                 SendInput(2, mask, sizeof(INPUT));
-                PostMessageW(window, toggleMessage, 0, 0);
             }
+            if (result.action != Action::none)
+                PostMessageW(window, toggleMessage, static_cast<WPARAM>(result.action), 0);
+            if (result.swallow) return 1;
         }
     }
     return CallNextHookEx(nullptr, code, message, data);
 }
 
-void toggleRecording() {
-    if (editingKey || state == State::processing) return;
-    if (state == State::idle) {
-        if (const MMRESULT result = recorder.start(window); result != MMSYSERR_NOERROR) {
-            wchar_t message[MAXERRORLENGTH]{};
-            waveInGetErrorTextW(result, message, MAXERRORLENGTH);
-            idleStatus(L"Microphone: " + std::wstring(message));
+void beginRecording(bool held, bool translation) {
+    if (const MMRESULT result = recorder.start(window, settings.microphone); result != MMSYSERR_NOERROR) {
+        wchar_t message[MAXERRORLENGTH]{};
+        waveInGetErrorTextW(result, message, MAXERRORLENGTH);
+        idleStatus(L"Microphone: " + std::wstring(message));
+        return;
+    }
+    ++generation;
+    dictation = {};
+    dictation.live = settings.live && !translation;
+    dictation.translation = translation;
+    dictation.held = held;
+    dictation.target = foregroundFocus();
+    state = State::recording;
+    showStatus(translation ? L"\u25CF  Listening for translation" : L"\u25CF  Listening", RGB(156, 31, 51));
+}
+
+void deliverTranscript();
+
+void finalizeDictation() {
+    if (dictation.text.empty()) {
+        idleStatus(dictation.duration ? L"No speech was transcribed." : L"No audio recorded.");
+        return;
+    }
+    addHistory(settings, {std::time(nullptr), dictation.duration, dictation.translation, dictation.text});
+    dictation.finalizing = true;
+    dictation.deadline = GetTickCount64() + 1400;
+    deliverTranscript();
+}
+
+void processNextChunk() {
+    if (dictation.inFlight || dictation.finalizing) return;
+    std::vector<std::uint8_t> wav;
+    if (state == State::processing) {
+        wav = std::move(dictation.tail);
+        if (wav.empty()) {
+            finalizeDictation();
             return;
         }
-        state = State::recording;
-        showStatus(L"\u25CF  Listening", RGB(156, 31, 51));
-        return;
-    }
-
-    pasteTarget = foregroundFocus();
-    auto wav = recorder.finish();
-    if (wav.empty()) {
-        idleStatus(L"No audio recorded.");
-        return;
-    }
-    state = State::processing;
-    showStatus(L"Transcribing\u2026");
+    } else if (state == State::recording && dictation.live && recorder.audioBytes() >= liveChunkBytes) {
+        wav = recorder.takeChunk();
+    } else return;
+    dictation.duration += Recorder::duration(wav.size());
+    const TranscriptionOptions options{settings.model, dictation.translation ? L"" : settings.prompt,
+                                       dictation.translation ? settings.language : L""};
+    dictation.inFlight = true;
     try {
-        std::thread([wav = std::move(wav), key = apiKey, target = window] {
-            auto result = std::make_unique<Transcript>(transcribe(key, wav));
-            if (PostMessageW(target, transcriptMessage, 0, reinterpret_cast<LPARAM>(result.get())))
+        std::thread([wav = std::move(wav), key = apiKey, target = window, options, id = generation] {
+            auto result = std::make_unique<Transcript>(transcribe(key, wav, options));
+            if (PostMessageW(target, transcriptMessage, id, reinterpret_cast<LPARAM>(result.get())))
                 result.release();
         }).detach();
     } catch (const std::exception&) {
+        recorder.finish();
+        dictation.inFlight = false;
         idleStatus(L"Could not start transcription.");
     }
 }
 
+void stopRecording() {
+    if (!dictation.live) dictation.target = foregroundFocus();
+    dictation.tail = recorder.finish();
+    state = State::processing;
+    showStatus(dictation.translation ? L"Translating\u2026" : L"Transcribing\u2026");
+    processNextChunk();
+}
+
+void handleShortcut(Action action) {
+    if (editingKey || state == State::processing) return;
+    if (state == State::idle) {
+        if (action == Action::startHold || action == Action::toggle || action == Action::translate)
+            beginRecording(action == Action::startHold, action == Action::translate);
+        return;
+    }
+    if (action == Action::cancelHold && dictation.held) {
+        recorder.finish();
+        ++generation;
+        KillTimer(window, pasteTimer);
+        ShowWindow(window, SW_HIDE);
+        state = State::idle;
+    } else if ((action == Action::finishHold && dictation.held) ||
+               (action == Action::toggle && !dictation.translation) ||
+               (action == Action::translate && dictation.translation)) {
+        stopRecording();
+    }
+}
+
 bool writeClipboard(const std::wstring& text) {
-    const auto bytes = (text.size() + 1) * sizeof(wchar_t);
+    std::wstring normalized;
+    normalized.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\n' && (i == 0 || text[i - 1] != L'\r')) normalized += L'\r';
+        normalized += text[i];
+    }
+    const auto bytes = (normalized.size() + 1) * sizeof(wchar_t);
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (!memory) return false;
     auto* data = GlobalLock(memory);
@@ -234,7 +305,7 @@ bool writeClipboard(const std::wstring& text) {
         GlobalFree(memory);
         return false;
     }
-    std::memcpy(data, text.c_str(), bytes);
+    std::memcpy(data, normalized.c_str(), bytes);
     GlobalUnlock(memory);
     bool copied = false;
     if (OpenClipboard(window)) {
@@ -253,26 +324,240 @@ bool modifiersHeld() {
 }
 
 void deliverTranscript() {
-    const bool expired = GetTickCount64() >= pasteDeadline;
-    if (modifiersHeld() && !expired) return;
-    const bool copied = writeClipboard(pendingText);
-    if (!copied && !expired) return;
-
     KillTimer(window, pasteTimer);
-    pendingText.clear();
-    if (!copied) {
-        idleStatus(L"Could not access the clipboard.");
+    const auto now = GetTickCount64();
+    const bool expired = dictation.finalizing && now >= dictation.deadline;
+    if (!dictation.target.control || foregroundFocus() != dictation.target)
+        dictation.skipPaste = true;
+    if (now < dictation.clipboardReady) {
+        SetTimer(window, pasteTimer, 50, nullptr);
         return;
     }
-    if (pasteTarget.control && foregroundFocus() == pasteTarget && !modifiersHeld()) {
-        INPUT paste[] = {keyboardInput(VK_CONTROL), keyboardInput('V'),
-                         keyboardInput('V', KEYEVENTF_KEYUP), keyboardInput(VK_CONTROL, KEYEVENTF_KEYUP)};
-        if (SendInput(4, paste, sizeof(INPUT)) == 4) {
-            idleStatus(L"Done");
+    if (!dictation.skipPaste && dictation.pasted < dictation.text.size()) {
+        if (!modifiersHeld() && writeClipboard(dictation.text.substr(dictation.pasted))) {
+            INPUT paste[] = {keyboardInput(VK_CONTROL), keyboardInput('V'),
+                             keyboardInput('V', KEYEVENTF_KEYUP), keyboardInput(VK_CONTROL, KEYEVENTF_KEYUP)};
+            if (SendInput(4, paste, sizeof(INPUT)) == 4) {
+                const bool wholeTranscript = dictation.pasted == 0;
+                dictation.pasted = dictation.text.size();
+                if (dictation.finalizing && wholeTranscript) {
+                    idleStatus(dictation.partialError ? L"Partial transcript pasted" : L"Done");
+                    return;
+                }
+                dictation.clipboardReady = now + 250;
+                if (dictation.finalizing) SetTimer(window, pasteTimer, 50, nullptr);
+                return;
+            } else dictation.skipPaste = true;
+        }
+        if (!dictation.skipPaste && !expired) {
+            if (dictation.finalizing || !modifiersHeld()) SetTimer(window, pasteTimer, 50, nullptr);
             return;
         }
     }
-    idleStatus(L"Copied to clipboard");
+    if (!dictation.finalizing) return;
+    if (!writeClipboard(dictation.text)) {
+        if (!expired) SetTimer(window, pasteTimer, 50, nullptr);
+        else idleStatus(L"Could not access the clipboard.");
+        return;
+    }
+    if (dictation.partialError) idleStatus(L"Partial transcript copied");
+    else idleStatus(dictation.pasted == dictation.text.size() ? L"Done" : L"Copied to clipboard");
+}
+
+std::wstring fieldText(HWND dialog, int id) {
+    const HWND field = GetDlgItem(dialog, id);
+    std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(field)) + 1, L'\0');
+    text.resize(GetWindowTextW(field, text.data(), static_cast<int>(text.size())));
+    return text;
+}
+
+void addChoice(HWND dialog, int id, const wchar_t* text) {
+    SendDlgItemMessageW(dialog, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
+}
+
+constexpr int retentionOptions[]{0, 1, 7, 30, 90};
+
+INT_PTR CALLBACK setupDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
+    if (message == WM_INITDIALOG) {
+        addChoice(dialog, IDC_MIC, L"Windows default");
+        for (const auto& name : Recorder::microphones()) addChoice(dialog, IDC_MIC, name.c_str());
+        LRESULT micIndex = 0;
+        if (!settings.microphone.empty()) {
+            micIndex = SendDlgItemMessageW(dialog, IDC_MIC, CB_FINDSTRINGEXACT, -1,
+                                           reinterpret_cast<LPARAM>(settings.microphone.c_str()));
+            if (micIndex == CB_ERR)
+                micIndex = SendDlgItemMessageW(dialog, IDC_MIC, CB_ADDSTRING, 0,
+                                               reinterpret_cast<LPARAM>(settings.microphone.c_str()));
+        }
+        SendDlgItemMessageW(dialog, IDC_MIC, CB_SETCURSEL, micIndex, 0);
+        for (auto model : {L"gemini-transcribe-1", L"gemini-3.5-flash-lite", L"gemini-3.1-flash-lite"})
+            addChoice(dialog, IDC_MODEL, model);
+        SendDlgItemMessageW(dialog, IDC_MODEL, CB_LIMITTEXT, 100, 0);
+        SetDlgItemTextW(dialog, IDC_MODEL, settings.model.c_str());
+        addChoice(dialog, IDC_MODE, L"Complete recording");
+        addChoice(dialog, IDC_MODE, L"Live chunks (experimental)");
+        SendDlgItemMessageW(dialog, IDC_MODE, CB_SETCURSEL, settings.live, 0);
+        SetDlgItemTextW(dialog, IDC_PRIMARY, shortcutLabel(settings.primary).c_str());
+        SetDlgItemTextW(dialog, IDC_HANDSFREE, shortcutLabel(settings.handsFree).c_str());
+        SetDlgItemTextW(dialog, IDC_TRANSLATE, shortcutLabel(settings.translation).c_str());
+        for (int id : {IDC_PRIMARY, IDC_HANDSFREE, IDC_TRANSLATE, IDC_LANGUAGE})
+            SendDlgItemMessageW(dialog, id, EM_SETLIMITTEXT, 64, 0);
+        SendDlgItemMessageW(dialog, IDC_PROMPT, EM_SETLIMITTEXT, 2048, 0);
+        CheckDlgButton(dialog, IDC_HOLD, settings.hold ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemTextW(dialog, IDC_LANGUAGE, settings.language.c_str());
+        SetDlgItemTextW(dialog, IDC_PROMPT, settings.prompt.c_str());
+        int selection = 0;
+        for (int i = 0; i < static_cast<int>(std::size(retentionOptions)); ++i) {
+            const int days = retentionOptions[i];
+            const auto label = days ? std::to_wstring(days) + (days == 1 ? L" day" : L" days") : L"Off";
+            addChoice(dialog, IDC_RETENTION, label.c_str());
+            if (days == settings.retentionDays) selection = i;
+        }
+        SendDlgItemMessageW(dialog, IDC_RETENTION, CB_SETCURSEL, selection, 0);
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    switch (LOWORD(wParam)) {
+    case IDC_CHANGE_KEY:
+        DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_API_KEY), dialog, keyDialog, 0);
+        return TRUE;
+    case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    case IDOK: {
+        Settings updated;
+        if (SendDlgItemMessageW(dialog, IDC_MIC, CB_GETCURSEL, 0, 0) > 0)
+            updated.microphone = fieldText(dialog, IDC_MIC);
+        updated.model = fieldText(dialog, IDC_MODEL);
+        updated.language = fieldText(dialog, IDC_LANGUAGE);
+        updated.prompt = fieldText(dialog, IDC_PROMPT);
+        updated.live = SendDlgItemMessageW(dialog, IDC_MODE, CB_GETCURSEL, 0, 0) == 1;
+        updated.hold = IsDlgButtonChecked(dialog, IDC_HOLD) == BST_CHECKED;
+        updated.primary = parseShortcut(fieldText(dialog, IDC_PRIMARY));
+        updated.handsFree = parseShortcut(fieldText(dialog, IDC_HANDSFREE));
+        updated.translation = parseShortcut(fieldText(dialog, IDC_TRANSLATE));
+        const auto selection = SendDlgItemMessageW(dialog, IDC_RETENTION, CB_GETCURSEL, 0, 0);
+        if (selection >= 0 && selection < static_cast<LRESULT>(std::size(retentionOptions)))
+            updated.retentionDays = retentionOptions[selection];
+        if (!updated.primary.modifiers || !updated.handsFree.key || !updated.translation.key ||
+            updated.primary == updated.handsFree || updated.primary == updated.translation ||
+            updated.handsFree == updated.translation) {
+            MessageBoxW(dialog, L"Use three different shortcuts. Combine Ctrl, Win, Alt or Shift with a letter, "
+                        L"number, Space or F1–F24. The primary shortcut can use two modifiers alone.",
+                        appName, MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        if (updated.language.find_first_not_of(L" \r\n\t") == std::wstring::npos ||
+            !updated.model.starts_with(L"gemini-") ||
+            updated.model.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-.") != std::wstring::npos) {
+            MessageBoxW(dialog, L"Enter a Gemini model ID and a target language.", appName, MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        if (!saveSettings(updated)) {
+            MessageBoxW(dialog, L"Could not save WowGemini settings.", appName, MB_OK | MB_ICONERROR);
+            return TRUE;
+        }
+        if (!updated.retentionDays && settings.retentionDays && !saveHistory({}))
+            MessageBoxW(dialog, L"History is off. Windows could not remove the existing history file.",
+                        appName, MB_OK | MB_ICONWARNING);
+        if (updated.retentionDays && updated.retentionDays < settings.retentionDays)
+            loadHistory(updated.retentionDays);
+        settings = std::move(updated);
+        updateShortcuts();
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    default: return FALSE;
+    }
+}
+
+struct HistoryDialogData {
+    std::vector<HistoryEntry> entries;
+};
+
+int wordCount(const std::wstring& text) {
+    bool inWord = false;
+    int words = 0;
+    for (wchar_t ch : text) {
+        const bool word = !std::iswspace(ch);
+        if (word && !inWord) ++words;
+        inWord = word;
+    }
+    return words;
+}
+
+void populateHistory(HWND dialog, const std::vector<HistoryEntry>& entries) {
+    SendDlgItemMessageW(dialog, IDC_ENTRIES, LB_RESETCONTENT, 0, 0);
+    double duration = 0;
+    for (const auto& entry : entries) {
+        std::tm local{};
+        wchar_t time[32]{};
+        if (localtime_s(&local, &entry.timestamp) == 0) std::wcsftime(time, std::size(time), L"%b %d, %H:%M", &local);
+        std::wstring label(time);
+        label += entry.translated ? L"   Translation   " : L"   Dictation   ";
+        label += std::to_wstring(static_cast<int>(entry.duration + 0.5)) + L" s";
+        SendDlgItemMessageW(dialog, IDC_ENTRIES, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        duration += entry.duration;
+    }
+    std::wstring info = settings.retentionDays ? L"No saved transcripts." : L"History is off. Enable it in Setup.";
+    if (!entries.empty()) {
+        info = std::to_wstring(entries.size()) + L" saved  \u00B7  " +
+               std::to_wstring(static_cast<int>(duration + 0.5)) + L" s total audio";
+        SendDlgItemMessageW(dialog, IDC_ENTRIES, LB_SETCURSEL, 0, 0);
+        SetDlgItemTextW(dialog, IDC_PREVIEW, entries.front().text.c_str());
+    } else SetDlgItemTextW(dialog, IDC_PREVIEW, L"");
+    SetDlgItemTextW(dialog, IDC_INSIGHTS, info.c_str());
+    EnableWindow(GetDlgItem(dialog, IDC_CLEAR), !entries.empty());
+    EnableWindow(GetDlgItem(dialog, IDC_COPY), !entries.empty());
+}
+
+void selectHistoryEntry(HWND dialog, const std::vector<HistoryEntry>& entries) {
+    const auto selection = SendDlgItemMessageW(dialog, IDC_ENTRIES, LB_GETCURSEL, 0, 0);
+    if (selection < 0 || static_cast<std::size_t>(selection) >= entries.size()) return;
+    const auto& entry = entries[selection];
+    SetDlgItemTextW(dialog, IDC_PREVIEW, entry.text.c_str());
+    std::wstring info = std::to_wstring(static_cast<int>(entry.duration + 0.5)) + L" s audio";
+    if (!entry.translated && entry.duration >= 1)
+        info += L"  \u00B7  " + std::to_wstring(static_cast<int>(60 * wordCount(entry.text) / entry.duration + 0.5))
+                + L" words/min (estimated)";
+    SetDlgItemTextW(dialog, IDC_INSIGHTS, info.c_str());
+}
+
+INT_PTR CALLBACK historyDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        auto& history = *reinterpret_cast<HistoryDialogData*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        populateHistory(dialog, history.entries);
+        if (history.entries.size() == 1) selectHistoryEntry(dialog, history.entries);
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    auto& history = *reinterpret_cast<HistoryDialogData*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    switch (LOWORD(wParam)) {
+    case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    case IDC_ENTRIES:
+        if (HIWORD(wParam) == LBN_SELCHANGE) selectHistoryEntry(dialog, history.entries);
+        return TRUE;
+    case IDC_COPY: {
+        const auto selected = SendDlgItemMessageW(dialog, IDC_ENTRIES, LB_GETCURSEL, 0, 0);
+        if (selected >= 0 && static_cast<std::size_t>(selected) < history.entries.size() &&
+            !writeClipboard(history.entries[selected].text))
+            MessageBoxW(dialog, L"Could not access the clipboard.", appName, MB_OK | MB_ICONWARNING);
+        return TRUE;
+    }
+    case IDC_CLEAR:
+        if (MessageBoxW(dialog, L"Delete all saved transcripts from this PC?", appName,
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+            if (saveHistory({})) {
+                history.entries.clear();
+                populateHistory(dialog, history.entries);
+            } else MessageBoxW(dialog, L"Could not remove saved transcripts.", appName, MB_OK | MB_ICONERROR);
+        }
+        return TRUE;
+    default: return FALSE;
+    }
 }
 
 bool addTrayIcon() {
@@ -283,15 +568,38 @@ bool addTrayIcon() {
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     icon.uCallbackMessage = trayMessage;
     icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    std::wcscpy(icon.szTip, L"WowGemini (Ctrl + Win)");
+    const auto tooltip = std::wstring(appName) + L" (" + shortcutLabel(settings.primary) + L")";
+    std::wcsncpy(icon.szTip, tooltip.c_str(), std::size(icon.szTip) - 1);
     return Shell_NotifyIconW(NIM_ADD, &icon);
+}
+
+void runTrayCommand(UINT command) {
+    if (!editingKey && state == State::idle && (command == setupCommand || command == historyCommand)) {
+        editingKey = true;
+        if (command == setupCommand) {
+            DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SETUP), nullptr, setupDialog, 0);
+            NOTIFYICONDATAW icon{};
+            icon.cbSize = sizeof(icon);
+            icon.hWnd = window;
+            icon.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &icon);
+            addTrayIcon();
+        } else {
+            HistoryDialogData data{loadHistory(settings.retentionDays)};
+            DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_HISTORY), nullptr, historyDialog,
+                            reinterpret_cast<LPARAM>(&data));
+        }
+        editingKey = false;
+    }
+    if (command == quitCommand) DestroyWindow(window);
 }
 
 void openTrayMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING | (state == State::idle ? MF_ENABLED : MF_GRAYED),
-                changeKeyCommand, L"Change Gemini API key\u2026");
+    const auto enabled = MF_STRING | (state == State::idle ? MF_ENABLED : MF_GRAYED);
+    AppendMenuW(menu, enabled, setupCommand, L"Setup\u2026");
+    AppendMenuW(menu, enabled, historyCommand, L"History\u2026");
     AppendMenuW(menu, MF_STRING, quitCommand, L"Quit");
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -300,8 +608,7 @@ void openTrayMenu() {
                                        cursor.x, cursor.y, 0, window, nullptr);
     PostMessageW(window, WM_NULL, 0, 0);
     DestroyMenu(menu);
-    if (command == changeKeyCommand) promptForKey();
-    if (command == quitCommand) DestroyWindow(window);
+    runTrayCommand(command);
 }
 
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -331,30 +638,44 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             ShowWindow(hwnd, SW_HIDE);
         }
         return 0;
+    case WM_COMMAND:
+        runTrayCommand(LOWORD(wParam));
+        return 0;
     case toggleMessage:
-        toggleRecording();
+        handleShortcut(static_cast<Action>(wParam));
         return 0;
     case MM_WIM_DATA: {
         const auto result = recorder.onData(reinterpret_cast<HWAVEIN>(wParam),
                                             reinterpret_cast<WAVEHDR*>(lParam));
         if (result != MMSYSERR_NOERROR) {
             recorder.finish();
+            ++generation;
             idleStatus(L"Microphone disconnected or stopped.");
         } else if (state == State::recording && !recorder.active()) {
-            showStatus(L"Recording limit reached. Ctrl + Win to send.");
-        }
+            showStatus(L"Recording limit reached. Use your shortcut to send.");
+        } else if (state == State::recording) processNextChunk();
         return 0;
     }
     case transcriptMessage: {
         std::unique_ptr<Transcript> result(reinterpret_cast<Transcript*>(lParam));
+        if (wParam != generation || state == State::idle) return 0;
+        dictation.inFlight = false;
         if (!result->error.empty()) {
-            idleStatus(std::move(result->error));
+            recorder.finish();
+            if (dictation.text.empty()) idleStatus(std::move(result->error));
+            else {
+                state = State::processing;
+                dictation.partialError = true;
+                finalizeDictation();
+            }
             return 0;
         }
-        pendingText = std::move(result->text);
-        pasteDeadline = GetTickCount64() + 1000;
-        SetTimer(hwnd, pasteTimer, 30, nullptr);
-        deliverTranscript();
+        if (!result->text.empty()) {
+            if (!dictation.text.empty()) dictation.text += L' ';
+            dictation.text += result->text;
+            if (state == State::recording) deliverTranscript();
+        }
+        processNextChunk();
         return 0;
     }
     case trayMessage:
@@ -387,6 +708,9 @@ int WINAPI wWinMain(HINSTANCE appInstance, HINSTANCE, PWSTR, int) {
     }
     instance = appInstance;
     SetProcessDPIAware();
+    settings = loadSettings();
+    updateShortcuts();
+    if (settings.retentionDays) loadHistory(settings.retentionDays);
     readKey();
     if (apiKey.empty()) promptForKey();
     if (apiKey.empty()) {
@@ -412,7 +736,8 @@ int WINAPI wWinMain(HINSTANCE appInstance, HINSTANCE, PWSTR, int) {
         CloseHandle(singleInstance);
         return 1;
     }
-    showStatus(L"Ctrl + Win to start and stop", RGB(21, 29, 41), 3500);
+    showStatus((settings.hold ? L"Hold " : L"Press ") + shortcutLabel(settings.primary) +
+               (settings.hold ? L" to talk" : L" to start and stop"), RGB(21, 29, 41), 3500);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
