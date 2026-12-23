@@ -1,5 +1,7 @@
 # WowGemini
 
+**[Download WowGemini.exe for Windows](https://github.com/1-4m-5p33d/wowgemini/releases/latest/download/WowGemini.exe)**
+
 Windows dictation with your own Gemini API key. Press **Ctrl + Win**, talk, press it again, and the text appears where you were typing. The whole thing is a native Windows executable that lives in the system tray.
 
 ## Why I made it
