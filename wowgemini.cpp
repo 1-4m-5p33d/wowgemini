@@ -22,6 +22,7 @@ constexpr UINT transcriptMessage = WM_APP + 2;
 constexpr UINT trayMessage = WM_APP + 3;
 constexpr UINT_PTR hideTimer = 1;
 constexpr UINT_PTR pasteTimer = 2;
+constexpr UINT_PTR trayRetryTimer = 3;
 constexpr UINT setupCommand = 1;
 constexpr UINT historyCommand = 2;
 constexpr UINT quitCommand = 3;
@@ -40,6 +41,7 @@ HWND window{};
 HINSTANCE instance{};
 HHOOK keyboardHook{};
 UINT taskbarCreated{};
+unsigned trayRetries{};
 bool editingKey{};
 State state = State::idle;
 Recorder recorder;
@@ -176,6 +178,36 @@ void promptForKey() {
     if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_API_KEY), nullptr, keyDialog, 0) == -1)
         MessageBoxW(nullptr, L"The API key dialog could not open.", appName, MB_OK | MB_ICONERROR);
     editingKey = false;
+}
+
+void registerStartupOnce() {
+    constexpr wchar_t registrationKey[] = L"Software\\WowGemini";
+    constexpr wchar_t registrationValue[] = L"StartupRegistered";
+    constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    DWORD registered{};
+    DWORD size = sizeof(registered);
+    if (RegGetValueW(HKEY_CURRENT_USER, registrationKey, registrationValue, RRF_RT_REG_DWORD,
+                     nullptr, &registered, &size) == ERROR_SUCCESS && registered) return;
+
+    DWORD existingSize{};
+    const LSTATUS existing = RegGetValueW(HKEY_CURRENT_USER, runKey, appName, RRF_RT_ANY,
+                                          nullptr, nullptr, &existingSize);
+    if (existing == ERROR_FILE_NOT_FOUND) {
+        std::array<wchar_t, MAX_PATH> path{};
+        const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (!length || length == path.size()) return;
+
+        const std::wstring command = L"\"" + std::wstring(path.data(), length) + L"\" --startup";
+        if (command.size() >= MAX_PATH) return;
+        const auto bytes = static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t));
+        if (RegSetKeyValueW(HKEY_CURRENT_USER, runKey, appName, REG_SZ,
+                            command.c_str(), bytes) != ERROR_SUCCESS) return;
+    } else if (existing != ERROR_SUCCESS) return;
+
+    // Remember the initial registration even if the user later removes the Run value.
+    registered = 1;
+    RegSetKeyValueW(HKEY_CURRENT_USER, registrationKey, registrationValue,
+                    REG_DWORD, &registered, sizeof(registered));
 }
 
 INPUT keyboardInput(WORD key, DWORD flags = 0) {
@@ -633,6 +665,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
     case WM_TIMER:
         if (wParam == pasteTimer) deliverTranscript();
+        if (wParam == trayRetryTimer) {
+            if (addTrayIcon()) KillTimer(hwnd, trayRetryTimer);
+            else if (++trayRetries >= 30) {
+                KillTimer(hwnd, trayRetryTimer);
+                MessageBoxW(nullptr, L"Could not add WowGemini to the system tray.", appName,
+                            MB_OK | MB_ICONERROR);
+                DestroyWindow(hwnd);
+            }
+        }
         if (wParam == hideTimer) {
             KillTimer(hwnd, hideTimer);
             ShowWindow(hwnd, SW_HIDE);
@@ -693,13 +734,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     }
     default:
-        if (message == taskbarCreated) addTrayIcon();
+        if (message == taskbarCreated && addTrayIcon()) KillTimer(hwnd, trayRetryTimer);
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 }
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE appInstance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE appInstance, HINSTANCE, PWSTR commandLine, int) {
+    const bool launchedAtSignIn = std::wcscmp(commandLine, L"--startup") == 0;
     HANDLE singleInstance = CreateMutexW(nullptr, FALSE, L"Local\\WowGemini.Singleton");
     if (!singleInstance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -729,15 +771,19 @@ int WINAPI wWinMain(HINSTANCE appInstance, HINSTANCE, PWSTR, int) {
                                 nullptr, nullptr, instance, nullptr);
     }
     if (window) keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardProc, instance, 0);
-    if (!keyboardHook || !addTrayIcon()) {
+    if (!keyboardHook ||
+        (!addTrayIcon() && !(launchedAtSignIn && SetTimer(window, trayRetryTimer, 1000, nullptr)))) {
         MessageBoxW(nullptr, L"Could not start the keyboard shortcut or the tray icon.",
                     appName, MB_OK | MB_ICONERROR);
         if (window) DestroyWindow(window);
         CloseHandle(singleInstance);
         return 1;
     }
-    showStatus((settings.hold ? L"Hold " : L"Press ") + shortcutLabel(settings.primary) +
-               (settings.hold ? L" to talk" : L" to start and stop"), RGB(21, 29, 41), 3500);
+    if (!launchedAtSignIn) {
+        registerStartupOnce();
+        showStatus((settings.hold ? L"Hold " : L"Press ") + shortcutLabel(settings.primary) +
+                   (settings.hold ? L" to talk" : L" to start and stop"), RGB(21, 29, 41), 3500);
+    }
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);

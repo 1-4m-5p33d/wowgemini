@@ -14,12 +14,12 @@ That's why I used C++ and Win32. Windows already gives me a tray, a keyboard hoo
 
 | Measurement | Result on my PC |
 | --- | ---: |
-| Executable size | 397.5 KiB |
-| Idle working set | 12.38 MiB |
-| Idle private memory | 1.90 MiB |
+| Executable size | 399.5 KiB |
+| Idle working set | 11.48 MiB |
+| Idle private memory | 1.74 MiB |
 | CPU time during a 15-second idle sample | 0 ms recorded |
 
-The working set includes memory pages shared with Windows. These are measurements from one machine with the tray app running after its startup message disappeared. Recording, sending audio, and opening dialogs all do additional work. The RAM figures that sent me down this road were personal observations from Task Manager.
+The working set includes memory pages shared with Windows. These are measurements from one machine with the app sitting in the tray after a startup-mode launch. Recording, sending audio, and opening dialogs all do additional work. The RAM figures that sent me down this road were personal observations from Task Manager.
 
 ## Run it
 
@@ -31,6 +31,8 @@ Use the **x64** build on **64-bit Windows 10 or 11**.
 4. Press **Ctrl + Win** again. When Gemini replies, WowGemini puts the transcript on the clipboard and tries to paste it into the focused field.
 
 Once the status disappears, look for WowGemini in the system tray. **Setup** changes preferences, **History** opens saved transcripts, and **Quit** exits the process. You can send someone just the executable. Their API key is entered separately on their Windows account, and PowerShell is only used to build the app.
+
+The first successful launch adds WowGemini to **Windows Settings → Apps → Startup** for the current account. After that it opens directly in the tray when you sign in. Keep the executable where you first ran it so Windows can find it. To stop automatic launches, turn WowGemini off in Startup Apps. [Manage startup apps in Windows](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows)
 
 ## Shortcuts and modes
 
